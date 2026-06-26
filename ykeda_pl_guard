@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+
+set -o pipefail
+
+CONF=${YKEDA_PL_GUARD_CONF:-/hive-config/ykeda_pl_guard.conf}
+STATE=/run/hive/ykeda_pl_guard.state
+STATUS_JSON=/run/hive/ykeda_pl_guard.json
+LOCK=/run/hive/ykeda_pl_guard.lock
+LOG=${YKEDA_PL_GUARD_LOG:-/var/log/ykeda-pl-guard.log}
+YKEDA_BIN=${YKEDA_BIN:-/hive/opt/ykeda/ykeda_autofan}
+LAST_STAT=${LAST_STAT:-/run/hive/last_stat.json}
+
+ENABLED=0
+PL_MIN=120
+PL_MAX=170
+FAN_MAX=65
+FAN_HYSTERESIS=3
+PL_STEP=5
+PL_STEP_DOWN=10
+PL_STEP_UP=5
+UP_HOLD_CYCLES=6
+MIN_VALID_FAN=20
+SETTLE_CYCLES=3
+PANIC_FAN=75
+INTERVAL=30
+
+log() {
+  printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >/dev/null
+}
+
+load_config() {
+  if [[ -f "$CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONF"
+  fi
+
+  ENABLED=${ENABLED:-0}
+  PL_MIN=${PL_MIN:-120}
+  PL_MAX=${PL_MAX:-170}
+  FAN_MAX=${FAN_MAX:-65}
+  FAN_HYSTERESIS=${FAN_HYSTERESIS:-3}
+  PL_STEP=${PL_STEP:-5}
+  PL_STEP_DOWN=${PL_STEP_DOWN:-$PL_STEP}
+  PL_STEP_UP=${PL_STEP_UP:-$PL_STEP}
+  UP_HOLD_CYCLES=${UP_HOLD_CYCLES:-6}
+  MIN_VALID_FAN=${MIN_VALID_FAN:-20}
+  SETTLE_CYCLES=${SETTLE_CYCLES:-3}
+  PANIC_FAN=${PANIC_FAN:-75}
+  INTERVAL=${INTERVAL:-30}
+
+  [[ $PL_MIN =~ ^[0-9]+$ ]] || PL_MIN=120
+  [[ $PL_MAX =~ ^[0-9]+$ ]] || PL_MAX=170
+  [[ $FAN_MAX =~ ^[0-9]+$ ]] || FAN_MAX=65
+  [[ $FAN_HYSTERESIS =~ ^[0-9]+$ ]] || FAN_HYSTERESIS=3
+  [[ $PL_STEP =~ ^[0-9]+$ ]] || PL_STEP=5
+  [[ $PL_STEP_DOWN =~ ^[0-9]+$ ]] || PL_STEP_DOWN=$PL_STEP
+  [[ $PL_STEP_UP =~ ^[0-9]+$ ]] || PL_STEP_UP=$PL_STEP
+  [[ $UP_HOLD_CYCLES =~ ^[0-9]+$ ]] || UP_HOLD_CYCLES=6
+  [[ $MIN_VALID_FAN =~ ^[0-9]+$ ]] || MIN_VALID_FAN=20
+  [[ $SETTLE_CYCLES =~ ^[0-9]+$ ]] || SETTLE_CYCLES=3
+  [[ $PANIC_FAN =~ ^[0-9]+$ ]] || PANIC_FAN=75
+  [[ $INTERVAL =~ ^[0-9]+$ ]] || INTERVAL=30
+
+  if (( PL_MIN > PL_MAX )); then
+    local tmp=$PL_MIN
+    PL_MIN=$PL_MAX
+    PL_MAX=$tmp
+  fi
+  (( FAN_MAX < 1 )) && FAN_MAX=1
+  (( FAN_MAX > 100 )) && FAN_MAX=100
+  (( PL_STEP < 1 )) && PL_STEP=1
+  (( PL_STEP_DOWN < 1 )) && PL_STEP_DOWN=1
+  (( PL_STEP_UP < 1 )) && PL_STEP_UP=1
+  (( UP_HOLD_CYCLES < 1 )) && UP_HOLD_CYCLES=1
+  (( MIN_VALID_FAN < 1 )) && MIN_VALID_FAN=1
+  (( PANIC_FAN < FAN_MAX )) && PANIC_FAN=$FAN_MAX
+  (( INTERVAL < 5 )) && INTERVAL=5
+}
+
+write_config() {
+  umask 022
+  cat > "$CONF" <<EOF
+ENABLED=$ENABLED
+PL_MIN=$PL_MIN
+PL_MAX=$PL_MAX
+FAN_MAX=$FAN_MAX
+FAN_HYSTERESIS=$FAN_HYSTERESIS
+PL_STEP=$PL_STEP
+PL_STEP_DOWN=$PL_STEP_DOWN
+PL_STEP_UP=$PL_STEP_UP
+UP_HOLD_CYCLES=$UP_HOLD_CYCLES
+MIN_VALID_FAN=$MIN_VALID_FAN
+SETTLE_CYCLES=$SETTLE_CYCLES
+PANIC_FAN=$PANIC_FAN
+INTERVAL=$INTERVAL
+EOF
+}
+
+print_config() {
+  load_config
+  cat <<EOF
+ENABLED=$ENABLED
+PL_MIN=$PL_MIN
+PL_MAX=$PL_MAX
+FAN_MAX=$FAN_MAX
+FAN_HYSTERESIS=$FAN_HYSTERESIS
+PL_STEP=$PL_STEP
+PL_STEP_DOWN=$PL_STEP_DOWN
+PL_STEP_UP=$PL_STEP_UP
+UP_HOLD_CYCLES=$UP_HOLD_CYCLES
+MIN_VALID_FAN=$MIN_VALID_FAN
+SETTLE_CYCLES=$SETTLE_CYCLES
+PANIC_FAN=$PANIC_FAN
+INTERVAL=$INTERVAL
+EOF
+}
+
+avg_from_json() {
+  jq -er '
+    select(type == "object")
+    | .casefan
+    | select(type == "array" and length > 0)
+    | map(tonumber)
+    | (add / length)
+  ' 2>/dev/null
+}
+
+valid_avg() {
+  local avg=$1
+  awk -v avg="$avg" -v min="$MIN_VALID_FAN" 'BEGIN {exit !(avg >= min && avg <= 100)}'
+}
+
+avg_casefan() {
+  local json avg stat_age=999
+
+  if [[ -f "$LAST_STAT" ]]; then
+    stat_age=$(( $(date +%s) - $(stat --format='%Y' "$LAST_STAT") ))
+    if (( stat_age <= 30 )); then
+      avg=$(jq -er '
+        .params.ykeda_autofan_stats
+        | select(type == "object")
+        | .casefan
+        | select(type == "array" and length > 0)
+        | map(tonumber)
+        | (add / length)
+      ' "$LAST_STAT" 2>/dev/null)
+      if [[ -n "$avg" ]] && valid_avg "$avg"; then
+        echo "$avg"
+        return 0
+      fi
+    fi
+  fi
+
+  json=$(sudo -n "$YKEDA_BIN" --get_json 2>/dev/null || "$YKEDA_BIN" --get_json 2>/dev/null)
+  avg=$(avg_from_json <<<"$json")
+  if [[ -n "$avg" ]] && valid_avg "$avg"; then
+    echo "$avg"
+    return 0
+  fi
+
+  return 1
+}
+
+current_pl() {
+  nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits |
+    awk '{sum += int($1 + 0.5); count++} END {if (count > 0) printf "%d\n", int(sum / count + 0.5)}'
+}
+
+gpu_indexes() {
+  nvidia-smi --query-gpu=index --format=csv,noheader,nounits
+}
+
+gpu_limit_bounds() {
+  nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits |
+    awk -F, '
+      NR == 1 {min = int($1 + 0.5); max = int($2 + 0.5)}
+      {
+        cur_min = int($1 + 0.5)
+        cur_max = int($2 + 0.5)
+        if (cur_min > min) min = cur_min
+        if (cur_max < max) max = cur_max
+      }
+      END {if (NR > 0) printf "%d %d\n", min, max}
+    '
+}
+
+clamp_pl() {
+  local pl=$1 bounds hw_min hw_max
+  bounds=$(gpu_limit_bounds)
+  read -r hw_min hw_max <<<"$bounds"
+  [[ -z $hw_min ]] && hw_min=PL_MIN
+  [[ -z $hw_max ]] && hw_max=PL_MAX
+
+  (( pl < PL_MIN )) && pl=$PL_MIN
+  (( pl > PL_MAX )) && pl=$PL_MAX
+  (( pl < hw_min )) && pl=$hw_min
+  (( pl > hw_max )) && pl=$hw_max
+  echo "$pl"
+}
+
+apply_pl() {
+  local pl=$1 index
+  pl=$(clamp_pl "$pl")
+  while read -r index; do
+    [[ -z $index ]] && continue
+    nvidia-smi -i "$index" -pl "$pl" >/dev/null
+  done < <(gpu_indexes)
+  echo "$pl"
+}
+
+save_state() {
+  local avg=$1 pl=$2 action=$3 enabled=$4 cool_cycles=${5:-0} settle_cycles=${6:-0}
+  mkdir -p "$(dirname "$STATE")"
+  cat > "$STATE" <<EOF
+LAST_TS=$(date +%s)
+AVG_CASEFAN=$avg
+LAST_PL=$pl
+LAST_ACTION=$action
+ENABLED=$enabled
+COOL_CYCLES=$cool_cycles
+SETTLE_CYCLES_LEFT=$settle_cycles
+EOF
+  jq -cn \
+    --arg ts "$(date -Is)" \
+    --argjson enabled "$enabled" \
+    --argjson avg "$avg" \
+    --argjson pl "$pl" \
+    --arg action "$action" \
+    --argjson cool_cycles "$cool_cycles" \
+    --argjson settle_cycles "$settle_cycles" \
+    --argjson pl_min "$PL_MIN" \
+    --argjson pl_max "$PL_MAX" \
+    --argjson fan_max "$FAN_MAX" \
+    '{time:$ts, enabled:$enabled, avg_casefan:$avg, pl:$pl, action:$action, cool_cycles:$cool_cycles, settle_cycles:$settle_cycles, pl_min:$pl_min, pl_max:$pl_max, fan_max:$fan_max}' \
+    > "$STATUS_JSON"
+}
+
+tick() {
+  load_config
+  local avg cur target action restore_threshold cool_cycles settle_cycles
+  avg=$(avg_casefan) || {
+    log "cannot read Ykeda casefan data"
+    return 1
+  }
+  avg=$(awk -v v="$avg" 'BEGIN {printf "%.2f", v}')
+  cur=$(current_pl)
+  [[ -z $cur ]] && {
+    log "cannot read current PL"
+    return 1
+  }
+
+  if (( ENABLED != 1 )); then
+    save_state "$avg" "$cur" "disabled" 0 0 0
+    return 0
+  fi
+
+  target=$cur
+  action=hold
+  cool_cycles=0
+  settle_cycles=0
+  if [[ -f "$STATE" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE"
+    cool_cycles=${COOL_CYCLES:-0}
+    settle_cycles=${SETTLE_CYCLES_LEFT:-0}
+  fi
+  restore_threshold=$(( FAN_MAX - FAN_HYSTERESIS ))
+  (( restore_threshold < 1 )) && restore_threshold=1
+
+  if (( settle_cycles > 0 )) && ! awk -v avg="$avg" -v limit="$PANIC_FAN" 'BEGIN {exit !(avg >= limit)}'; then
+    settle_cycles=$(( settle_cycles - 1 ))
+    action=settle
+  elif awk -v avg="$avg" -v limit="$FAN_MAX" 'BEGIN {exit !(avg > limit)}'; then
+    target=$(( cur - PL_STEP_DOWN ))
+    action=down
+    cool_cycles=0
+  elif awk -v avg="$avg" -v limit="$restore_threshold" 'BEGIN {exit !(avg < limit)}'; then
+    cool_cycles=$(( cool_cycles + 1 ))
+    if (( cool_cycles >= UP_HOLD_CYCLES )); then
+      target=$(( cur + PL_STEP_UP ))
+      action=up
+      cool_cycles=0
+    else
+      action=cooldown
+    fi
+  else
+    cool_cycles=0
+  fi
+
+  target=$(clamp_pl "$target")
+  if (( target != cur )); then
+    target=$(apply_pl "$target")
+    settle_cycles=$SETTLE_CYCLES
+    log "casefan_avg=${avg}% threshold=${FAN_MAX}% action=$action pl=${cur}->${target}W range=${PL_MIN}-${PL_MAX}W cool_cycles=${cool_cycles}/${UP_HOLD_CYCLES} settle=${settle_cycles}"
+  else
+    [[ $action == up || $action == down ]] && action=hold
+  fi
+
+  save_state "$avg" "$target" "$action" 1 "$cool_cycles" "$settle_cycles"
+}
+
+run_loop() {
+  exec 9>"$LOCK"
+  flock -n 9 || {
+    echo "ykeda_pl_guard is already running"
+    exit 1
+  }
+
+  log "started"
+  while true; do
+    tick
+    load_config
+    sleep "$INTERVAL"
+  done
+}
+
+status() {
+  print_config
+  echo
+  if [[ -f "$STATE" ]]; then
+    cat "$STATE"
+  else
+    echo "STATE=not_started"
+  fi
+  echo
+  nvidia-smi --query-gpu=index,power.limit,temperature.gpu --format=csv,noheader,nounits
+}
+
+usage() {
+  cat <<EOF
+Usage:
+  ykeda-pl-guard status
+  ykeda-pl-guard enable
+  ykeda-pl-guard disable
+  ykeda-pl-guard set [enabled=0|1] [pl_min=120] [pl_max=170] [fan_max=65] [hysteresis=3] [step=5] [step_down=10] [step_up=5] [up_hold=6] [settle=3] [panic_fan=75] [min_valid_fan=20] [interval=30]
+  ykeda-pl-guard run
+  ykeda-pl-guard tick
+EOF
+}
+
+cmd=${1:-status}
+shift || true
+
+case "$cmd" in
+  run)
+    run_loop
+    ;;
+  tick)
+    tick
+    ;;
+  status)
+    status
+    ;;
+  enable)
+    load_config
+    ENABLED=1
+    write_config
+    echo "enabled"
+    ;;
+  disable)
+    load_config
+    ENABLED=0
+    write_config
+    echo "disabled"
+    ;;
+  set)
+    load_config
+    for kv in "$@"; do
+      key=${kv%%=*}
+      value=${kv#*=}
+      case "$key" in
+        enabled) ENABLED=$value ;;
+        pl_min) PL_MIN=$value ;;
+        pl_max) PL_MAX=$value ;;
+        fan_max) FAN_MAX=$value ;;
+        hysteresis|fan_hysteresis) FAN_HYSTERESIS=$value ;;
+        step|pl_step) PL_STEP=$value ;;
+        step_down|pl_step_down) PL_STEP_DOWN=$value ;;
+        step_up|pl_step_up) PL_STEP_UP=$value ;;
+        up_hold|up_hold_cycles) UP_HOLD_CYCLES=$value ;;
+        settle|settle_cycles) SETTLE_CYCLES=$value ;;
+        panic_fan) PANIC_FAN=$value ;;
+        min_valid_fan) MIN_VALID_FAN=$value ;;
+        interval) INTERVAL=$value ;;
+        *)
+          echo "unknown setting: $key" >&2
+          exit 2
+          ;;
+      esac
+    done
+    write_config
+    print_config
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

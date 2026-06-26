@@ -1,0 +1,12 @@
+[Unit]
+Description=Ykeda external fan based NVIDIA PL guard
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/hive/opt/ykeda/ykeda_pl_guard run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
